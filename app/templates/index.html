@@ -46,6 +46,15 @@
   .tag.fail { background:#fee2e2; color:var(--red); }
   .muted { color:var(--muted); }
   .row2 { margin-top:16px; }
+  #snapshot { display:flex; justify-content:space-between; align-items:center;
+              gap:10px; margin:16px 0 10px; font-size:13px; color:var(--muted); }
+  #snapshot .warn { color:var(--amber); font-weight:600; }
+  #snapshot .ok { color:var(--green); font-weight:600; }
+  #stale-banner { display:none; margin:0 0 12px; padding:10px 14px; border-radius:8px;
+                  background:#fffbeb; border:1px solid #fde68a; color:var(--amber);
+                  font-size:13px; }
+  #stale-banner.show { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  #stale-banner button { padding:3px 10px; font-size:12px; }
 </style>
 </head>
 <body>
@@ -64,6 +73,20 @@
     <div id="result"></div>
   </section>
 
+  <div id="stale-banner">
+    <span id="stale-msg"></span>
+    <button type="button" id="retry-overview">重试刷新总览</button>
+  </div>
+
+  <section class="card">
+    <h2>项目总览
+      <button class="ghost" id="refresh-overview" type="button">刷新总览</button>
+    </h2>
+    <div id="snapshot">
+      <span id="snapshot-status" class="muted">尚未加载</span>
+    </div>
+  </section>
+
   <section class="grid" style="margin-top:16px" id="cards"></section>
 
   <section class="card row2">
@@ -79,14 +102,63 @@
 const $ = (id) => document.getElementById(id);
 const fmt = (n) => n == null ? "—" : Number(n).toLocaleString("zh-CN") + " B";
 let projects = [];
+let lastSnapshot = null;       // last *successful*, consistent overview
+let lastLoadedAt = null;       // when that snapshot was fetched
 
-async function load() {
-  const res = await fetch("/api/projects");
-  const data = await res.json();
-  projects = data.projects;
+function showStale(msg) {
+  $("stale-msg").textContent = msg;
+  $("stale-banner").classList.add("show");
+}
+
+function clearStale() {
+  $("stale-banner").classList.remove("show");
+}
+
+async function loadOverview() {
+  // On failure (e.g. 503 overview_unavailable while handovers land back to
+  // back) the previously rendered cards stay untouched: we keep the last good
+  // overview and ask the user to retry.
+  let res, data;
+  try {
+    res = await fetch("/api/projects");
+    data = await res.json();
+  } catch (err) {
+    showStale(`总览刷新失败（网络错误），仍显示上次成功的总览。`);
+    return;
+  }
+  if (!res.ok) {
+    showStale(
+      `暂时拿不到一致的盘面结果（${data.code || res.status}）：` +
+      `${data.message || "请稍后重试"}。页面仍显示上次成功的总览。`
+    );
+    return;
+  }
+  projects = data.projects || [];
+  lastSnapshot = data.snapshot || null;
+  lastLoadedAt = new Date();
+  clearStale();
   renderCards();
   renderSelectors();
+  renderSnapshot();
+}
+
+async function load() {
+  await loadOverview();
   loadEvents();
+}
+
+function renderSnapshot() {
+  const el = $("snapshot-status");
+  if (!lastSnapshot) {
+    el.className = "muted";
+    el.textContent = "尚未加载";
+    return;
+  }
+  const at = lastLoadedAt.toLocaleTimeString("zh-CN");
+  el.className = "ok";
+  el.textContent =
+    `最近刷新 ${at} · 盘面纪元 #${lastSnapshot.epoch}` +
+    `（第 ${lastSnapshot.attempts} 次遍历取得一致快照，${projects.length} 个项目）`;
 }
 
 function renderCards() {
@@ -162,6 +234,8 @@ async function loadEvents() {
 }
 
 $("refresh").addEventListener("click", () => { load(); });
+$("refresh-overview").addEventListener("click", () => { loadOverview(); });
+$("retry-overview").addEventListener("click", () => { loadOverview(); });
 
 $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();

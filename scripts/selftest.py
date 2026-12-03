@@ -18,6 +18,15 @@ seeded demo data. It verifies:
   8. concurrency: two handovers racing for the same source directory, one
      wins and the other fails cleanly
   9. unsafe path components are rejected
+ 10. accounting-time drift is re-validated against commit-time state
+ 11. refresh/handover interleaving: one handover landing during an overview
+     still yields a complete, single-epoch snapshot (directory ownership
+     appears in exactly one project, usages match an independent re-walk)
+ 12. back-to-back handovers can exhaust the bounded refresh attempts, raising
+     overview_unavailable while leaving the disk consistent
+ 13. failure rollback visibility: a refresh can only see the pre-handover or
+     the fully rolled-back state, never a half-moved tree; and an overview
+     walking the scanned project never blocks a small handover
 """
 
 from __future__ import annotations
@@ -30,7 +39,13 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from storage import HandoverError, Store, account_tree  # noqa: E402
+from storage import (  # noqa: E402
+    MAX_OVERVIEW_ATTEMPTS,
+    HandoverError,
+    OverviewUnavailable,
+    Store,
+    account_tree,
+)
 
 PASS = 0
 FAIL = 0
@@ -386,6 +401,270 @@ def test_concurrent_modification_revalidation(root: str) -> None:
           store.project_detail("t")["usage_bytes"] == expected)
 
 
+def test_overview_interleaved_with_one_handover(root: str) -> None:
+    print("\n[11] 刷新与移交交错：只发生一次移交，仍拿到完整一致快照")
+    store = new_store(
+        root,
+        quotas={"p1": 10 ** 9, "p2": 10 ** 9, "p3": 10 ** 9},
+    )
+    base = os.path.join(root, "projects")
+    write(os.path.join(base, "p1", "docs", "a.bin"), 12_000, "a")
+    write(os.path.join(base, "p1", "docs", "b.bin"), 8_000, "b")
+    write(os.path.join(base, "p1", "keep", "k.bin"), 5_000, "k")
+    write(os.path.join(base, "p2", "build", "c.bin"), 20_000, "c")
+    os.makedirs(os.path.join(base, "p3", "placeholder"), exist_ok=True)
+
+    started = threading.Event()
+    proceed = threading.Event()
+    handed_over = threading.Event()
+
+    # Fire exactly one handover while the overview is between project walks.
+    # The callback is invoked on every retry attempt too, so the gate ensures
+    # only the first pass actually moves the directory.
+    def handover_mid_overview(name: str) -> None:
+        if name == "p1" and not handed_over.is_set():
+            started.set()
+            proceed.wait(timeout=10)
+            if not handed_over.is_set():
+                store.handover("p1", "p2", "docs")
+                handed_over.set()
+
+    store.overview_project_callback = handover_mid_overview
+    started_overview = threading.Event()
+
+    def overview_job() -> None:
+        started_overview.set()
+        try:
+            test_overview_interleaved_with_one_handover.result = store.overview()
+        except BaseException as exc:  # noqa: BLE001 - surface thread failures
+            test_overview_interleaved_with_one_handover.error = exc
+
+    test_overview_interleaved_with_one_handover.error = None
+    t = threading.Thread(target=overview_job)
+    t.start()
+    check("总览遍历已开始", started_overview.wait(timeout=5))
+    check("总览走到 p1 并被挂起", started.wait(timeout=5))
+    proceed.set()
+    t.join(timeout=20)
+    check("总览线程正常结束", not t.is_alive())
+    check("总览线程无异常",
+          test_overview_interleaved_with_one_handover.error is None,
+          str(test_overview_interleaved_with_one_handover.error))
+
+    snap = test_overview_interleaved_with_one_handover.result
+    check("返回带纪元的一致快照", snap["snapshot"]["consistent"] is True
+          and isinstance(snap["snapshot"]["epoch"], int))
+    check("一次移交后总览至少重试了 1 次", snap["snapshot"]["attempts"] >= 2,
+          str(snap["snapshot"]["attempts"]))
+
+    by_name = {p["name"]: p for p in snap["projects"]}
+    check("三个项目全部在快照中", set(by_name) == {"p1", "p2", "p3"},
+          str(set(by_name)))
+
+    # Directory ownership: docs must appear in exactly one project's listing
+    # (never both, neither missing).
+    owners = {
+        name: any(d["name"] == "docs" for d in p["directories"])
+        for name, p in by_name.items()
+    }
+    check("docs 目录归属唯一（仅 p2 持有）",
+          owners == {"p1": False, "p2": True, "p3": False}, str(owners))
+
+    # Every returned usage matches an independent full re-walk on the now
+    # stable disk, and inode dedup holds.
+    for name, p in by_name.items():
+        expected = account_tree(os.path.join(base, name))
+        check(f"{name} 快照用量与独立重算一致 = {expected.usage_bytes}",
+              p["usage_bytes"] == expected.usage_bytes,
+              f"{p['usage_bytes']} != {expected.usage_bytes}")
+        check(f"{name} 唯一 inode 数与独立重算一致",
+              p["unique_inodes"] == expected.unique_inodes)
+        dir_names = {d["name"] for d in p["directories"]}
+        real_dirs = {
+            n for n in os.listdir(os.path.join(base, name))
+            if os.path.isdir(os.path.join(base, name, n))
+        }
+        check(f"{name} 目录清单与盘面完全一致", dir_names == real_dirs,
+              f"{dir_names} != {real_dirs}")
+
+    check("p1 盘面上已无 docs", not os.path.exists(os.path.join(base, "p1", "docs")))
+    check("p2 盘面上已有 docs", os.path.isdir(os.path.join(base, "p2", "docs")))
+    check("成功事件数 = 1",
+          sum(1 for e in store.events() if e["status"] == "success") == 1)
+
+
+test_overview_interleaved_with_one_handover.result = None
+test_overview_interleaved_with_one_handover.error = None
+
+
+def test_back_to_back_handovers_exhaust_refresh(root: str) -> None:
+    print("\n[12] 移交接连发生：总览重试耗尽后报 overview_unavailable，盘面仍一致")
+    store = new_store(
+        root,
+        quotas={"src": 10 ** 9, "dst": 10 ** 9},
+    )
+    base = os.path.join(root, "projects")
+    # More directories than MAX_OVERVIEW_ATTEMPTS * projects, so every retry
+    # attempt still finds something to move and the epoch advances each time.
+    for i in range(15):
+        write(os.path.join(base, "src", f"d{i:02d}", "f.bin"), 1_000 + i, f"d{i}")
+    os.makedirs(os.path.join(base, "dst", "placeholder"), exist_ok=True)
+
+    # Every project step of every overview attempt lands another handover, so
+    # the epoch advances inside every attempt and consistency is unreachable.
+    def churn(_name: str) -> None:
+        remaining = sorted(
+            n for n in os.listdir(os.path.join(base, "src"))
+            if os.path.isdir(os.path.join(base, "src", n))
+        )
+        if remaining:
+            store.handover("src", "dst", remaining[0])
+
+    store.overview_project_callback = churn
+    attempts_before = store.overview_attempts
+    raised = False
+    try:
+        store.overview()
+    except OverviewUnavailable as exc:
+        raised = True
+        check("错误码 = overview_unavailable", exc.code == "overview_unavailable")
+        check("明细携带尝试次数", exc.details.get("attempts") is not None)
+    check("重试耗尽后抛出 OverviewUnavailable", raised)
+    check(f"恰好尝试 {store.overview_attempts - attempts_before} 次",
+          store.overview_attempts - attempts_before == MAX_OVERVIEW_ATTEMPTS)
+
+    # The disk itself stays coherent: every directory exists in exactly one
+    # project and no bytes were lost or duplicated.
+    src_dirs = {n for n in os.listdir(os.path.join(base, "src"))
+                if os.path.isdir(os.path.join(base, "src", n))}
+    dst_dirs = {n for n in os.listdir(os.path.join(base, "dst"))
+                if os.path.isdir(os.path.join(base, "dst", n))}
+    check("移交过的目录在 src 与 dst 中不重不漏",
+          src_dirs.isdisjoint(dst_dirs - {"placeholder"})
+          and len(src_dirs) + len(dst_dirs - {"placeholder"}) == 15,
+          f"{src_dirs} | {dst_dirs}")
+    total_after = (
+        account_tree(os.path.join(base, "src")).usage_bytes
+        + account_tree(os.path.join(base, "dst")).usage_bytes
+    )
+    expected_total = sum(1_000 + i for i in range(15))
+    check("全盘总用量无丢失", total_after == expected_total,
+          f"{total_after} != {expected_total}")
+
+    # After the storm ends, the next refresh immediately succeeds.
+    store.overview_project_callback = None
+    snap = store.overview()
+    check("盘面稳定后下次刷新成功且一致", snap["snapshot"]["consistent"] is True)
+    check("稳定后刷新一次完成", snap["snapshot"]["attempts"] == 1)
+
+
+def test_rollback_and_inflight_visibility(root: str) -> None:
+    print("\n[13] 失败回滚：刷新只见移交前或回滚后的稳定盘面，且不阻塞小移交")
+    store = new_store(
+        root,
+        quotas={"s": 10 ** 9, "t": 10 ** 9, "u": 10 ** 9},
+    )
+    base = os.path.join(root, "projects")
+    write(os.path.join(base, "s", "pkg", "a.bin"), 9_000, "a")
+    write(os.path.join(base, "s", "pkg", "b.bin"), 3_000, "b")
+    os.makedirs(os.path.join(base, "t", "placeholder"), exist_ok=True)
+    os.makedirs(os.path.join(base, "u", "placeholder"), exist_ok=True)
+    write(os.path.join(base, "u", "small", "s.bin"), 2_500, "small")
+
+    entered = threading.Event()
+    release = threading.Event()
+    seen_during_commit = []
+    outcome: dict = {}
+
+    # After the rename, while the commit section is still in flight, grow one
+    # moved file so the post-rename verification walk no longer matches the
+    # projection computed before the rename. The commit then rolls the rename
+    # back inside the same section.
+    def mutating_gate(info: dict) -> None:
+        # Only the doomed pkg handover is tampered with; the small handover
+        # sharing this store must keep its post-rename verification intact.
+        if info["directory"] != "pkg":
+            return
+        with open(os.path.join(info["dst_dir"], "a.bin"), "ab") as fh:
+            fh.write(b"x")
+        entered.set()
+        seen_during_commit.append(store._stable_state())
+        release.wait(timeout=10)
+
+    store.post_rename_callback = mutating_gate
+
+    def doomed_handover() -> None:
+        try:
+            store.handover("s", "t", "pkg")
+        except HandoverError as exc:
+            outcome["error"] = exc
+
+    th = threading.Thread(target=doomed_handover)
+    th.start()
+    check("移交已进入提交后阶段", entered.wait(timeout=10))
+
+    # While the commit is in flight (tree already renamed), an overview must
+    # wait rather than publish the half-moved state.
+    def concurrent_overview() -> None:
+        outcome["snap"] = store.overview()
+
+    ov = threading.Thread(target=concurrent_overview)
+    ov.start()
+    time.sleep(0.3)
+    check("总览在提交进行中等待而不是返回中间态", ov.is_alive())
+    check("进行中标记对刷新可见",
+          all(busy is True for _e, busy in seen_during_commit),
+          str(seen_during_commit))
+
+    # A small handover's accounting walk must not be blocked by the waiting
+    # overview: walks never hold the commit lock.
+    small_started = threading.Event()
+    store.accounting_callback = lambda path: (
+        small_started.set() if path.endswith("small") else None
+    )
+
+    def small_job() -> None:
+        outcome["small"] = store.handover("u", "t", "small")
+
+    small_thread = threading.Thread(target=small_job)
+    small_thread.start()
+    check("小移交的核算阶段未被总览阻塞", small_started.wait(timeout=5))
+
+    release.set()
+    th.join(timeout=15)
+    small_thread.join(timeout=15)
+    ov.join(timeout=20)
+    check("所有线程正常结束",
+          not (th.is_alive() or ov.is_alive() or small_thread.is_alive()))
+
+    err = outcome.get("error")
+    check("被篡改的移交以 verification_failed 失败并回滚",
+          err is not None and err.code == "verification_failed"
+          and err.details.get("rolled_back") is True,
+          str(err))
+    check("回滚后 pkg 回到来源项目 s",
+          os.path.isdir(os.path.join(base, "s", "pkg")))
+    check("目标项目 t 中没有残留 pkg",
+          not os.path.exists(os.path.join(base, "t", "pkg")))
+    check("小移交 small 仍成功落入 t",
+          os.path.isdir(os.path.join(base, "t", "small")))
+
+    snap = outcome["snap"]
+    check("并发总览最终拿到一致快照", snap["snapshot"]["consistent"] is True)
+    by_name = {p["name"]: p for p in snap["projects"]}
+    owners = {
+        name: any(d["name"] == "pkg" for d in p["directories"])
+        for name, p in by_name.items()
+    }
+    check("快照里 pkg 只归属于 s（回滚后的稳定盘面）",
+          owners == {"s": True, "t": False, "u": False}, str(owners))
+    for name, p in by_name.items():
+        expected = account_tree(os.path.join(base, name))
+        check(f"回滚后 {name} 快照用量与盘面一致 = {expected.usage_bytes}",
+              p["usage_bytes"] == expected.usage_bytes,
+              f"{p['usage_bytes']} != {expected.usage_bytes}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="artifact-selftest-") as tmp:
         tests = [
@@ -399,6 +678,9 @@ def main() -> int:
             test_race_same_source,
             test_unsafe_names,
             test_concurrent_modification_revalidation,
+            test_overview_interleaved_with_one_handover,
+            test_back_to_back_handovers_exhaust_refresh,
+            test_rollback_and_inflight_visibility,
         ]
         for idx, fn in enumerate(tests):
             case_root = os.path.join(tmp, f"case{idx}")

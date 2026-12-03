@@ -6,7 +6,7 @@ import os
 
 from flask import Flask, jsonify, render_template, request
 
-from storage import HandoverError, Store
+from storage import HandoverError, OverviewUnavailable, Store
 
 
 def create_app() -> Flask:
@@ -23,7 +23,24 @@ def create_app() -> Flask:
 
     @app.get("/api/projects")
     def api_projects():
-        return jsonify({"projects": store.overview()})
+        # A successful response is always one full-volume snapshot taken from a
+        # single stable disk view. When handovers keep landing back-to-back and
+        # no consistent snapshot can be captured, answer 503 so the page can
+        # keep showing its last good overview and prompt a retry.
+        try:
+            return jsonify(store.overview())
+        except OverviewUnavailable as exc:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": exc.code,
+                        "message": exc.message,
+                        "details": exc.details,
+                    }
+                ),
+                503,
+            )
 
     @app.post("/api/handover")
     def api_handover():
